@@ -3,6 +3,7 @@
  * @brief Qt5 雙視區點雲檢視器與命令列入口。 / Qt5 dual-pane point-cloud viewer and command-line entry point.
  */
 #include "cloud.h"
+#include "contours.h"
 #include <QApplication>
 #include <QComboBox>
 #include <QCheckBox>
@@ -71,6 +72,10 @@ class Viewer : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
     /// 兩側實際上傳的點數。 / Actual uploaded point counts for both panes.
     int counts[4]{0, 0, 0, 0};
     int paneModes[2]{0,1};
+    QOpenGLBuffer contourBuffer;
+    std::vector<Point> contourVertices;
+    bool contoursBuilt=false,contoursDirty=true;
+    QString contourError;
     bool paneColumns[2]{false,false},paneGround[2]{true,true},showAxes=true,photoMode=false;
     static bool visibleLayer(int mode,int layer) {return (mode==0&&layer==0)||(mode==1&&(layer==1||layer==2))||(mode==2&&layer==1)||(mode==3&&layer==2)||(mode==4&&layer==3);}
 
@@ -86,11 +91,28 @@ class Viewer : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
     int colorMode = 2;
     float colorMin = 0, colorMax = 1;
 
+    /** @brief 每份資料首次選等高線時建立顯示快取，不重算料面或體積。
+     *         Lazily cache contours once per dataset without recomputing surface or volume.
+     */
+    void prepareContours() {
+        if(contoursBuilt||!cloud) return;
+        contoursBuilt=true;contoursDirty=true;contourVertices.clear();contourError.clear();
+        if(!cloud->meshVolume.enabled||!cloud->meshVolume.error.isEmpty()||cloud->meshVolume.surface.empty()) {
+            contourError="等高線需要有效料面 Mesh；請啟用 Mesh 並確認體積分析成功。";return;
+        }
+        try {
+            const auto segments=buildContours(cloud->meshVolume.surface);contourVertices.reserve(segments.size()*2);
+            for(const auto &segment:segments) for(const auto &p:{segment.a,segment.b}) contourVertices.push_back({float(p[0]),float(p[1]),float(p[2]),0});
+            if(contourVertices.empty()) contourError="此料面沒有跨越 0.1 m 高程的等高線。";
+        } catch(const std::exception &e) {contourVertices.clear();contourError="無法建立等高線："+QString::fromUtf8(e.what());}
+    }
+
     /** @brief 將 context 設為 current 後釋放 GL 資源。 / Make the context current and release GL resources. */
     void cleanup() {
         if (!context()) return;
         makeCurrent();
         for (auto &buffer : buffers) buffer.destroy();
+        contourBuffer.destroy();contoursDirty=true;
         vao.destroy(); shader.removeAllShaders(); ready = false;
         doneCurrent();
     }
@@ -141,6 +163,7 @@ class Viewer : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
             "#version 330 core\nin vec3 pointColor; out vec4 frag; void main(){frag=vec4(pointColor,1);}") && shader.link();
         if (!ok) { glError = shader.log(); return; }
         vao.create(); for (auto &buffer : buffers) buffer.create();
+        contourBuffer.create();contoursDirty=true;
         glEnable(GL_DEPTH_TEST); glEnable(GL_PROGRAM_POINT_SIZE);
         ready = true; dirty = true;
     }
@@ -210,6 +233,22 @@ class Viewer : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
             glDisableVertexAttribArray(0);
             glDisableVertexAttribArray(1);
         }
+        if(contoursDirty) {
+            contourBuffer.bind();contourBuffer.setUsagePattern(QOpenGLBuffer::StaticDraw);
+            contourBuffer.allocate(contourVertices.data(),int(contourVertices.size()*sizeof(Point)));contourBuffer.release();contoursDirty=false;
+        }
+        for(int pane=0;pane<2;++pane) if(paneModes[pane]==6&&!contourVertices.empty()) {
+            const int left=pane?width()/2:0,paneWidth=pane?width()-left:width()/2;
+            glViewport(int(left*dpr),0,int(paneWidth*dpr),int(height()*dpr));shader.setUniformValue("mvp",camera(paneWidth));
+            shader.setUniformValue("colorMode",2);shader.setUniformValue("colorMin",colorMin);shader.setUniformValue("colorMax",colorMax);
+            shader.setUniformValue("fillHighlight",false);shader.setUniformValue("semanticHighlight",false);
+            shader.setUniformValue("hideRoof",false);shader.setUniformValue("zSlice",false);
+            contourBuffer.bind();glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
+            glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,sizeof(Point),nullptr);
+            glVertexAttribPointer(1,1,GL_FLOAT,GL_FALSE,sizeof(Point),reinterpret_cast<void *>(offsetof(Point,intensity)));
+            glDrawArrays(GL_LINES,0,int(contourVertices.size()));
+            glDisableVertexAttribArray(0);glDisableVertexAttribArray(1);contourBuffer.release();
+        }
         shader.release(); vao.release();
         /** @brief 使用相同矩陣將原點與軸端投影到畫面；2D 疊圖不受點雲深度遮擋。
          *         Project the origin and axis endpoints with the same matrix; 2D overlays remain visible over cloud depth.
@@ -271,10 +310,12 @@ class Viewer : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
                 for(int a=0;a<3;++a) {p.setPen(QPen(colors[a],2));const auto end=project(ends[a]);p.drawLine(origin,end);p.drawText(end+QPointF(4,-4),names[a]);}
                 p.setPen(Qt::white);p.drawEllipse(origin,3,3);p.drawText(origin+QPointF(5,15),"O (0, 0, 0)");
             }
-            const QStringList names{"原始點雲","處理後料面","清理後實測","補點","柱體量測證據","不顯示點雲"};
+            const QStringList names{"原始點雲","處理後料面","清理後實測","補點","柱體量測證據","不顯示點雲","等高線（Z，每 0.1 m）"};
             int displayed=0;for(int layer=0;layer<4;++layer) if(visibleLayer(paneModes[i],layer)) displayed+=counts[layer];
             QString title=names[paneModes[i]]+QString(" | 抽樣 %1 點").arg(displayed);
-            if(i==0&&hideLeftRoof&&cloud&&cloud->hasRoofPlanes) title+="（隱藏屋頂與構架）";
+            if(paneModes[i]==6) title=names[6]+QString(" | %1 線段").arg(qulonglong(contourVertices.size()/2));
+            if(paneModes[i]==6&&!contourError.isEmpty()) {p.setPen(Qt::yellow);p.drawText(left+12,65,contourError);}
+            if(i==0&&paneModes[i]!=6&&hideLeftRoof&&cloud&&cloud->hasRoofPlanes) title+="（隱藏屋頂與構架）";
             if(!photoMode) {
                 p.fillRect(QRect(left+5,5,paneWidth-10,27), QColor(10,15,20,210));
                 p.setPen(Qt::white);p.drawText(left+12,24,title);
@@ -288,7 +329,7 @@ class Viewer : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
         /** @brief 與 GPU 相同的藍到紅線性色階，超出範圍時使用端點色。
          *         The same linear blue-to-red scale as the GPU; out-of-range values use endpoint colors.
          */
-        if (!photoMode && cloud && colorMode != 0) {
+        if (!photoMode && cloud && (colorMode != 0||paneModes[0]==6||paneModes[1]==6)) {
             QRect bar(20,height()-46,240,12);
             QLinearGradient gradient(bar.topLeft(),bar.topRight());
             gradient.setColorAt(0,QColor::fromRgbF(.1,.25,1));
@@ -358,7 +399,7 @@ public:
      * @param enabled 是否顯示疊圖。 / Whether to show overlays.
      */
     /** @brief 顯示候選原量測證據及語意截面，不混入料堆資料。 / Show proposal evidence and sections without adding them to material data. */
-    void setPaneDisplay(int pane,int mode,bool columns,bool ground) {if(pane<0||pane>1||mode<0||mode>5) return;paneModes[pane]=mode;paneColumns[pane]=columns;paneGround[pane]=ground;update();}
+    void setPaneDisplay(int pane,int mode,bool columns,bool ground) {if(pane<0||pane>1||mode<0||mode>6) return;paneModes[pane]=mode;paneColumns[pane]=columns;paneGround[pane]=ground;if(mode==6) prepareContours();update();}
     void setLeftRoofDepth(float depth) {roofHideDepth=std::clamp(depth,.1f,15.f);update();}
     void setLeftRoofHidden(bool hidden) {hideLeftRoof=hidden;update();}
     void setAxesVisible(bool visible) {showAxes=visible;update();}
@@ -408,9 +449,10 @@ public:
      * @param value 已成功處理、不可為空的點雲結果。 / Non-null, successfully processed cloud result.
      * @param axis 座標軸長度，單位公尺。 / Axis length in meters.
      */
-    void clearCloud() {cloud.reset();for(auto &count:counts) count=0;dirty=false;update();}
+    void clearCloud() {cloud.reset();for(auto &count:counts) count=0;dirty=false;contourVertices.clear();contourError.clear();contoursBuilt=false;contoursDirty=true;update();}
     void setCloud(std::shared_ptr<Cloud> value, float axis) {
         cloud = std::move(value); axisSize = axis; dirty = true; reset();
+        contourVertices.clear();contourError.clear();contoursBuilt=false;contoursDirty=true;
     }
     /** @brief 依點雲、原點與軸端重新取景並清除互動位移。 / Reframe the cloud, origin, and axis endpoints and clear interactive offsets. */
     void reset() {
@@ -680,7 +722,7 @@ int main(int argc, char **argv) {
     QComboBox *paneMode[2];QCheckBox *paneColumns[2],*paneGround[2];
     for(int pane=0;pane<2;++pane) {
         displayRow->addWidget(new QLabel(pane?"右側顯示":"左側顯示"));paneMode[pane]=new QComboBox;
-        paneMode[pane]->addItems({"原始點雲","處理後料面（實測＋補點）","清理後實測","補點","柱體量測證據","不顯示點雲"});paneMode[pane]->setCurrentIndex(pane?1:0);
+        paneMode[pane]->addItems({"原始點雲","處理後料面（實測＋補點）","清理後實測","補點","柱體量測證據","不顯示點雲","等高線（0.1 m）"});paneMode[pane]->setCurrentIndex(pane?1:0);
         paneColumns[pane]=new QCheckBox("柱體框");paneGround[pane]=new QCheckBox("地面與料堆邊界");paneGround[pane]->setChecked(true);
         displayRow->addWidget(paneMode[pane]);displayRow->addWidget(paneColumns[pane]);displayRow->addWidget(paneGround[pane]);if(!pane) displayRow->addSpacing(20);
     }
@@ -727,7 +769,10 @@ int main(int argc, char **argv) {
     });
     QObject::connect(hideRoof,&QCheckBox::toggled,viewer,[viewer,hideRoof,roofDepth](bool on){viewer->setLeftRoofHidden(on);roofDepth->setEnabled(on&&hideRoof->isEnabled());});
     QObject::connect(roofDepth,QOverload<double>::of(&QDoubleSpinBox::valueChanged),viewer,[viewer](double depth){viewer->setLeftRoofDepth(float(depth));});
-    auto applyDisplay=[&] {for(int pane=0;pane<2;++pane) viewer->setPaneDisplay(pane,paneMode[pane]->currentIndex(),paneColumns[pane]->isChecked(),paneGround[pane]->isChecked());};
+    auto applyDisplay=[&] {const bool contours=paneMode[0]->currentIndex()==6||paneMode[1]->currentIndex()==6;
+        if(contours) colorSelect->setCurrentIndex(2);
+        colorSelect->setEnabled(!contours);
+        for(int pane=0;pane<2;++pane) viewer->setPaneDisplay(pane,paneMode[pane]->currentIndex(),paneColumns[pane]->isChecked(),paneGround[pane]->isChecked());};
     for(int pane=0;pane<2;++pane) {
         QObject::connect(paneMode[pane],QOverload<int>::of(&QComboBox::currentIndexChanged),&window,[&](int){applyDisplay();});
         QObject::connect(paneColumns[pane],&QCheckBox::toggled,&window,[&](bool){applyDisplay();});QObject::connect(paneGround[pane],&QCheckBox::toggled,&window,[&](bool){applyDisplay();});
@@ -776,7 +821,7 @@ int main(int argc, char **argv) {
             for(const auto &p:v.piles) {const int row=volumeTable->rowCount();volumeTable->insertRow(row);const double values[]{double(p.id),p.volume,p.area,p.measuredVolume,p.estimatedVolume,p.enclosedUnknownCells*.01};for(int col=0;col<6;++col) volumeTable->setItem(row,col,new QTableWidgetItem(QString::number(values[col],'f',col?2:0)));}
         }
         if(parser.isSet("smoke-test")) QTimer::singleShot(1500,app.get(),[&] {
-            bool ok=viewer->graphicsReady();for(int pane=0;pane<2&&ok;++pane) for(int mode=0;mode<6&&ok;++mode) {paneMode[pane]->setCurrentIndex(mode);ok=!viewer->grabFramebuffer().isNull();}
+            bool ok=viewer->graphicsReady();for(int pane=0;pane<2&&ok;++pane) for(int mode=0;mode<7&&ok;++mode) {paneMode[pane]->setCurrentIndex(mode);ok=!viewer->grabFramebuffer().isNull();}
             std::cout<<"Compact pane selections: "<<(ok?"PASS":"FAIL")<<std::endl;app->exit(ok?0:2);
         });
     });
